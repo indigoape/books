@@ -122,18 +122,34 @@ jobs:
 
   report:
     name: Report failed books
-    needs: [build, deploy]
+    needs: [plan, build, assemble, deploy]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Fail the run if any book failed to build
+      - name: Fail the run if any stage failed
         env:
+          PLAN: ${{ needs.plan.result }}
           BUILD: ${{ needs.build.result }}
+          ASSEMBLE: ${{ needs.assemble.result }}
           DEPLOY: ${{ needs.deploy.result }}
         run: |
-          echo "build: $BUILD, deploy: $DEPLOY"
-          if [[ "$BUILD" != "success" ]]; then
-            echo "::error::At least one book failed to build; see the Assemble site summary."
+          echo "plan: $PLAN, build: $BUILD, assemble: $ASSEMBLE, deploy: $DEPLOY"
+          failed=0
+          if [[ "$PLAN" != "success" ]]; then
+            echo "::error::Reading books.yml failed ($PLAN), so no book was built."
             exit 1
           fi
+          if [[ "$BUILD" != "success" ]]; then
+            echo "::error::At least one book failed to build ($BUILD); see the Assemble site summary."
+            failed=1
+          fi
+          if [[ "$ASSEMBLE" != "success" ]]; then
+            echo "::error::Assembling the site failed ($ASSEMBLE): no book built, or packaging failed."
+            failed=1
+          fi
+          if [[ "$DEPLOY" != "success" ]]; then
+            echo "::error::Deploying to GitHub Pages failed or was skipped ($DEPLOY)."
+            failed=1
+          fi
+          exit "$failed"
