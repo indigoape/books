@@ -74,7 +74,7 @@ jobs:
       - name: Render
         env:
           SLUG: ${{ matrix.slug }}
-        run: scripts/build-book.sh book "$SLUG" out
+        run: scripts/build-book.sh book "$SLUG" "out/book-$SLUG"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: book-${{ matrix.slug }}
@@ -99,6 +99,10 @@ jobs:
         with:
           pattern: book-*
           path: artifacts
+          # Each artifact holds book-<slug>/ at its root, so merging keeps one folder per book,
+          # however many books there are. (Without merging, a single matching artifact is
+          # unpacked straight into artifacts/ with no book-<slug>/ folder.)
+          merge-multiple: true
       - name: Assemble _site (fails only if no book built)
         run: uv run scripts/books.py assemble books.yml artifacts _site | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
