@@ -1,0 +1,14 @@
+# A tiny book whose own default profile must still load when build-book.sh adds its profile.
+project:
+  type: book
+
+profile:
+  default: extra
+
+book:
+  title: "Fixture book"
+  chapters:
+    - index.qmd
+
+format:
+  html: default

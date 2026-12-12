@@ -1,0 +1,22 @@
+# The books published at https://indigoape.dev/books/<slug>/.
+#
+# Each entry:
+#   repo:   owner/name of the book's public GitHub repo (a Quarto book project).
+#   slug:   the URL path under /books/ (lower-case letters, digits and hyphens).
+#   ref:    optional branch, tag or commit to build; the repo's default branch if left out.
+#   quarto: the Quarto version to render with, the same one the book is built with.
+#   apt:    optional Ubuntu packages the render needs (TeX for PDF, librsvg for SVG figures).
+#
+# A book with a uv.lock is rendered through `uv sync --locked` and `uv run quarto render`,
+# so its code cells run with the book's own locked Python environment.
+
+books:
+  - repo: indigoape/music-handbook
+    slug: music-handbook
+    quarto: 1.11.9
+    apt:
+      - texlive-latex-recommended
+      - texlive-latex-extra
+      - texlive-fonts-recommended
+      - lmodern
+      - librsvg2-bin
