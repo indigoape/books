@@ -1,0 +1,139 @@
+# Render every book in books.yml and publish them together at https://indigoape.dev/books/.
+# Pages source must be "GitHub Actions" (Settings > Pages > Build and deployment).
+name: Publish books
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *" # daily, 04:17 UTC
+  push:
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Read books.yml
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      books: ${{ steps.books.outputs.books }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - id: books
+        run: |
+          books="$(uv run scripts/books.py matrix books.yml)"
+          echo "books=${books}" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.slug }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false # one failing book must not stop the others
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.books) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out ${{ matrix.repo }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: book
+          persist-credentials: false
+      - name: Install system packages
+        if: matrix.apt != ''
+        env:
+          APT_PACKAGES: ${{ matrix.apt }}
+        run: |
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086 # a space-separated list, checked by books.py
+          sudo apt-get install -y -qq --no-install-recommends $APT_PACKAGES
+      - uses: quarto-dev/quarto-actions/setup@8a96df13519ee81fd526f2dfca5962811136661b # v2.2.0
+        with:
+          version: ${{ matrix.quarto }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Render
+        env:
+          SLUG: ${{ matrix.slug }}
+        run: scripts/build-book.sh book "$SLUG" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: book-${{ matrix.slug }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Assemble site
+    needs: [plan, build]
+    # Run even when some books failed; the books that built are still published.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: book-*
+          path: artifacts
+      - name: Assemble _site (fails only if no book built)
+        run: uv run scripts/books.py assemble books.yml artifacts _site | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  report:
+    name: Report failed books
+    needs: [build, deploy]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Fail the run if any book failed to build
+        env:
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          echo "build: $BUILD, deploy: $DEPLOY"
+          if [[ "$BUILD" != "success" ]]; then
+            echo "::error::At least one book failed to build; see the Assemble site summary."
+            exit 1
+          fi
