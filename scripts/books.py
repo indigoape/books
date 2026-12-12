@@ -7,6 +7,7 @@
 Usage (through uv, which installs PyYAML for the script):
   uv run scripts/books.py matrix books.yml              # JSON list for the build matrix
   uv run scripts/books.py meta BOOK_DIR                 # JSON {title, subtitle} of a book
+  uv run scripts/books.py profiles BOOK_DIR             # the book's default profiles: a,b
   uv run scripts/books.py assemble books.yml ARTIFACTS SITE
       # copies ARTIFACTS/book-<slug>/site to SITE/<slug>, writes SITE/index.html,
       # prints a Markdown report; exits 1 if no book was built.
@@ -20,42 +21,55 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import yaml
 
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
-APT_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
-REF_RE = re.compile(r"^[A-Za-z0-9_./-]*$")
+# Always used with re.fullmatch, so a trailing newline cannot slip through.
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+APT_RE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
+REF_RE = re.compile(r"[A-Za-z0-9_./-]*")
 
 
 def load_books(path: Path) -> list[dict[str, str]]:
     """Read and check books.yml; return one dict per book with every field as a string."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    entries = data.get("books") or []
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping with a 'books' key, got {type(data).__name__}")
+    entries = data.get("books")
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: 'books' must be a list, got {type(entries).__name__}")
     if not entries:
         raise ValueError(f"{path}: no books listed")
     seen: set[str] = set()
     out = []
     for i, entry in enumerate(entries):
         where = f"{path}: book {i + 1}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where}: expected a mapping, got {type(entry).__name__}")
         repo = str(entry.get("repo", ""))
         slug = str(entry.get("slug", ""))
         ref = str(entry.get("ref", "") or "")
         quarto = str(entry.get("quarto", ""))
-        apt = [str(p) for p in entry.get("apt") or []]
-        if not REPO_RE.match(repo):
+        apt_raw = entry.get("apt")
+        if apt_raw is None:
+            apt_raw = []
+        if not isinstance(apt_raw, list):
+            raise ValueError(f"{where}: apt must be a list of package names, got {apt_raw!r}")
+        apt = [str(p) for p in apt_raw]
+        if not REPO_RE.fullmatch(repo):
             raise ValueError(f"{where}: repo must be owner/name, got {repo!r}")
-        if not SLUG_RE.match(slug):
+        if not SLUG_RE.fullmatch(slug):
             raise ValueError(f"{where}: slug must be lower-case letters, digits, hyphens")
         if slug in seen:
             raise ValueError(f"{where}: slug {slug!r} is used twice")
-        if not VERSION_RE.match(quarto):
+        if not VERSION_RE.fullmatch(quarto):
             raise ValueError(f"{where}: quarto must be a version like 1.11.9, got {quarto!r}")
-        if not REF_RE.match(ref):
+        if not REF_RE.fullmatch(ref):
             raise ValueError(f"{where}: ref {ref!r} has unexpected characters")
-        bad = [p for p in apt if not APT_RE.match(p)]
+        bad = [p for p in apt if not APT_RE.fullmatch(p)]
         if bad:
             raise ValueError(f"{where}: bad apt package names {bad}")
         seen.add(slug)
@@ -63,18 +77,50 @@ def load_books(path: Path) -> list[dict[str, str]]:
     return out
 
 
+def _quarto_config(book_dir: Path) -> dict:
+    """Read the book's _quarto.yml (or _quarto.yaml)."""
+    for name in ("_quarto.yml", "_quarto.yaml"):
+        path = Path(book_dir) / name
+        if path.is_file():
+            config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if not isinstance(config, dict):
+                raise ValueError(f"{path}: expected a mapping")
+            return config
+    raise FileNotFoundError(f"{book_dir}: no _quarto.yml or _quarto.yaml")
+
+
 def book_meta(book_dir: Path) -> dict[str, str]:
-    """Return the book's title and subtitle from its _quarto.yml (empty strings if unset)."""
-    config = yaml.safe_load((Path(book_dir) / "_quarto.yml").read_text(encoding="utf-8")) or {}
-    book = config.get("book") or {}
+    """Return the book's title and subtitle from its Quarto config (empty strings if unset)."""
+    book = _quarto_config(book_dir).get("book") or {}
     return {"title": str(book.get("title") or ""), "subtitle": str(book.get("subtitle") or "")}
 
 
-def _inline_maths_to_text(text: str) -> str:
-    r"""Make a subtitle readable as plain text: drop $...$ and simple LaTeX like \mathbb{Z}_{12}."""
-    text = re.sub(r"\$([^$]*)\$", r"\1", text)
-    text = re.sub(r"\\[A-Za-z]+\{([^}]*)\}", r"\1", text)
-    return re.sub(r"_\{([^}]*)\}", r"\1", text)
+def default_profiles(book_dir: Path) -> list[str]:
+    """Return the book's default Quarto profiles (`profile: default:`); --profile replaces them."""
+    profile = _quarto_config(book_dir).get("profile") or {}
+    default = profile.get("default") if isinstance(profile, dict) else None
+    if not default:
+        return []
+    items = default if isinstance(default, list) else str(default).split(",")
+    return [str(p).strip() for p in items if str(p).strip()]
+
+
+def _tex_to_text(text: str) -> str:
+    r"""Make a title readable as plain text: $\mathbb{Z}_{12}$ becomes Z12.
+
+    Only $...$ spans whose inside looks like TeX (a backslash, brace, ^ or _) change, so
+    prices such as "$5 to $10" stay as written.
+    """
+
+    def clean(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if not re.search(r"[\\{}^_]", inner):
+            return match.group(0)
+        inner = re.sub(r"\\[A-Za-z]+\{([^}]*)\}", r"\1", inner)
+        inner = re.sub(r"\\[A-Za-z]+", "", inner)
+        return re.sub(r"[{}^_]", "", inner)
+
+    return re.sub(r"\$([^$]+)\$", clean, text)
 
 
 PAGE = """<!DOCTYPE html>
@@ -146,13 +192,14 @@ ITEM = """<li>
 
 def _item(slug: str, meta: dict[str, str], site_dir: Path) -> str:
     esc = html.escape
-    title = meta.get("title") or slug
-    subtitle = _inline_maths_to_text(meta.get("subtitle") or "")
+    title = _tex_to_text(meta.get("title") or "") or slug
+    subtitle = _tex_to_text(meta.get("subtitle") or "")
     sub_html = f'  <p class="subtitle">{esc(subtitle)}</p>\n' if subtitle else ""
     downloads = ""
     for ext, label in (("pdf", "PDF"), ("epub", "EPUB")):
         for f in sorted(site_dir.glob(f"*.{ext}")):
-            downloads += f' <a href="./{slug}/{esc(f.name)}" download>{label}</a>'
+            href = f"./{slug}/{quote(f.name)}"
+            downloads += f' <a href="{esc(href)}" download>{label}</a>'
     return ITEM.format(slug=slug, title=esc(title), subtitle=sub_html, downloads=downloads)
 
 
@@ -164,7 +211,9 @@ def assemble(books_yml: Path, artifacts: Path, site: Path) -> dict[str, list[str
     """
     built, failed, items = [], [], []
     site = Path(site)
-    site.mkdir(parents=True, exist_ok=True)
+    if site.exists():
+        shutil.rmtree(site)  # start clean: a re-run must not crash or keep stale files
+    site.mkdir(parents=True)
     for book in load_books(books_yml):
         slug = book["slug"]
         src = Path(artifacts) / f"book-{slug}"
@@ -186,6 +235,9 @@ def main(argv: list[str]) -> int:
     """Command-line entry point."""
     if len(argv) == 2 and argv[0] == "matrix":
         print(json.dumps(load_books(Path(argv[1]))))
+        return 0
+    if len(argv) == 2 and argv[0] == "profiles":
+        print(",".join(default_profiles(Path(argv[1]))))
         return 0
     if len(argv) == 2 and argv[0] == "meta":
         print(json.dumps(book_meta(Path(argv[1]))))

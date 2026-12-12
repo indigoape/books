@@ -32,14 +32,18 @@ book:
   site-url: ${base_url}/${slug}/
 EOF
 
+# --profile replaces the book's own `profile: default:` list, so pass those first, then ours.
+defaults="$(uv run --quiet "${here}/books.py" profiles "${book_dir}")"
+profiles="${defaults:+${defaults},}${profile}"
+
 cd "${book_dir}"
 rm -rf "${render_dir}"
 if [[ -f uv.lock ]]; then
   # The book's locked Python environment (Jupyter kernel and its own packages).
   uv sync --locked
-  uv run --locked quarto render --profile "${profile}"
+  uv run --locked quarto render --profile "${profiles}"
 else
-  quarto render --profile "${profile}"
+  quarto render --profile "${profiles}"
 fi
 
 if [[ ! -f "${render_dir}/index.html" ]]; then

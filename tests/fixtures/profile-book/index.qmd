@@ -1,0 +1,3 @@
+# Preface {.unnumbered}
+
+A tiny book for testing `scripts/build-book.sh`.

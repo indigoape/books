@@ -5,6 +5,9 @@ Run: uv run --with pyyaml python -m unittest discover -s tests
 
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,12 +72,53 @@ class LoadBooks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load("books: []\n")
 
+    def test_rejects_apt_that_is_not_a_list(self):
+        with self.assertRaisesRegex(ValueError, "apt must be a list"):
+            self.load("books:\n  - {repo: a/b, slug: x, quarto: 1.11.9, apt: lmodern}\n")
+
+    def test_patterns_match_the_whole_value(self):
+        # A trailing newline must not slip past a $-anchored pattern.
+        ok = {"repo": "a/b", "slug": "x", "quarto": "1.11.9", "ref": "v1", "apt": ["lmodern"]}
+        for field in ok:
+            bad = dict(ok)
+            bad[field] = ["lmodern\n"] if field == "apt" else ok[field] + "\n"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.load(json.dumps({"books": [bad]}))  # JSON is YAML
+
+    def test_rejects_wrong_shapes_with_context(self):
+        cases = {
+            "- a\n": "mapping",
+            "books: {repo: a/b}\n": "list",
+            "books:\n  - just-a-string\n": "book 1",
+        }
+        for text, needle in cases.items():
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, needle):
+                self.load(text)
+
 
 class Meta(unittest.TestCase):
     def test_title_and_subtitle_from_quarto_yml(self):
         tmp = Path(tempfile.mkdtemp())
         write(tmp / "_quarto.yml", 'book:\n  title: "A & B"\n  subtitle: Sub\n')
         self.assertEqual(books.book_meta(tmp), {"title": "A & B", "subtitle": "Sub"})
+
+    def test_reads_quarto_yaml_spelling(self):
+        tmp = Path(tempfile.mkdtemp())
+        write(tmp / "_quarto.yaml", "book:\n  title: T\n")
+        self.assertEqual(books.book_meta(tmp)["title"], "T")
+
+    def test_default_profiles(self):
+        tmp = Path(tempfile.mkdtemp())
+        cases = {
+            "project:\n  type: book\n": [],
+            "profile:\n  default: draft\n": ["draft"],
+            "profile:\n  default: [a, b]\n": ["a", "b"],
+            "profile:\n  default: a, b\n": ["a", "b"],
+        }
+        for text, want in cases.items():
+            write(tmp / "_quarto.yml", text)
+            with self.subTest(text=text):
+                self.assertEqual(books.default_profiles(tmp), want)
 
     def test_missing_title_gives_empty_strings(self):
         tmp = Path(tempfile.mkdtemp())
@@ -120,9 +164,53 @@ class Assemble(unittest.TestCase):
         result = books.assemble(self.books_yml, self.artifacts, self.site)
         self.assertEqual(result["failed"], ["one"])
 
+    def test_second_run_replaces_the_site(self):
+        self.built("one", "One")
+        books.assemble(self.books_yml, self.artifacts, self.site)
+        write(self.site / "stale.html", "old")
+        result = books.assemble(self.books_yml, self.artifacts, self.site)
+        self.assertEqual(result["built"], ["one"])
+        self.assertFalse((self.site / "stale.html").exists())
+
+    def test_download_names_are_percent_encoded(self):
+        self.built("one", "One", files=("index.html", "a b&c.pdf"))
+        books.assemble(self.books_yml, self.artifacts, self.site)
+        index = (self.site / "index.html").read_text(encoding="utf-8")
+        self.assertIn('href="./one/a%20b%26c.pdf"', index)
+
+    def test_tex_is_cleaned_only_where_it_looks_like_tex(self):
+        root = self.artifacts / "book-one"
+        meta = {"title": "Arithmetic of $\\mathbb{Z}_{12}$", "subtitle": "From $5 to $10"}
+        write(root / "book.json", json.dumps(meta))
+        write(root / "site" / "index.html", "x")
+        books.assemble(self.books_yml, self.artifacts, self.site)
+        index = (self.site / "index.html").read_text(encoding="utf-8")
+        self.assertIn(">Arithmetic of Z12</a>", index)
+        self.assertIn("From $5 to $10", index)
+
     def test_none_built_raises(self):
         with self.assertRaises(RuntimeError):
             books.assemble(self.books_yml, self.artifacts, self.site)
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "profile-book"
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "build-book.sh"
+
+
+@unittest.skipUnless(shutil.which("quarto") and shutil.which("uv"), "needs quarto and uv")
+class BuildBookWithDefaultProfile(unittest.TestCase):
+    """build-book.sh keeps the book's own default profile and adds ours."""
+
+    def test_default_profile_still_applies(self):
+        tmp = Path(tempfile.mkdtemp())
+        book = tmp / "book"
+        shutil.copytree(FIXTURE, book)
+        env = {**os.environ, "BOOKS_BASE_URL": "https://example.test/books"}
+        subprocess.run([str(SCRIPT), str(book), "fixture", str(tmp / "out")], check=True, env=env)
+        page = (tmp / "out" / "site" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Set by the default profile", page)
+        sitemap = (tmp / "out" / "site" / "sitemap.xml").read_text(encoding="utf-8")
+        self.assertIn("https://example.test/books/fixture/", sitemap)
 
 
 if __name__ == "__main__":
